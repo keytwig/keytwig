@@ -46,13 +46,15 @@ keytwig import --scan --dry-run  # what would be imported from your project .env
 keytwig import --scan
 keytwig run -k STRIPE_SECRET_KEY -- ./deploy.sh
 cd ~/code/shop && keytwig run -p -- npm run dev   # the project's own secrets, usual names
-keytwig install all              # MCP server in Claude Code, Codex, Cursor, Windsurf, Hermes, Grok, Antigravity
+keytwig install all              # MCP server in Claude Code, Codex, Cursor, Windsurf, Hermes, Grok, Antigravity, OpenCode
 ```
 
 ## Agents
 
-`keytwig install <claude|codex|cursor|windsurf|hermes|grok|antigravity|all>` (antigravity: standalone and T3-managed) registers `keytwig mcp --agent <harness>`
-(config backed up as `*.keytwig.bak`). Tools exposed — none returns a value:
+`keytwig install <claude|codex|cursor|windsurf|hermes|grok|antigravity|opencode|all>` registers `keytwig mcp --agent <harness>`
+(config backed up as `*.keytwig.bak`; antigravity: standalone and T3-managed; opencode: the global
+`opencode.json` in `~/.config/opencode` or `$XDG_CONFIG_HOME/opencode`, with `opencode.jsonc` read but
+never rewritten). Tools exposed — none returns a value:
 
 - `keytwig_http` — make an HTTP request injecting `{{NAME}}` placeholders directly (no shell), restricted by `[secrets.NAME] allowed_hosts`, response masked
 - `keytwig_run` — run a shell command with secrets injected (`keys`, `file_keys`, or `project: true`); output masked

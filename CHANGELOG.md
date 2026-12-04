@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0] - Unreleased
+
+- OpenCode support in `keytwig install`, `keytwig uninstall`, and `keytwig doctor`: keytwig is registered as a local MCP server in the global `opencode.json` (`~/.config/opencode`, or `$XDG_CONFIG_HOME/opencode`). `opencode.jsonc` is read but never rewritten, so its comments stay.
+
 ## [0.2.0] - 2026-11-24
 
 - Per-secret `[secrets.NAME]` configuration with `allowed_hosts` (exact and wildcard subdomain matching, deny by default), `expires`, and `note`, plus expiry checks in `keytwig doctor`.
