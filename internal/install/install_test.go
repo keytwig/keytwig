@@ -266,7 +266,11 @@ func TestOpencodeJSONCIsReadButNeverRewritten(t *testing.T) {
 	}
 
 	// A hand-written entry is still seen by install, doctor, and uninstall.
-	with := []byte("{\n  // keep me\n  \"mcp\": { \"servers\": { \"keytwig\": { \"type\": \"local\", \"command\": [\"" + fakeBin + "\", \"mcp\"] } } },\n}\n")
+	bin, err := json.Marshal(fakeBin) // JSON string literal, so Windows backslashes stay escaped
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := []byte("{\n  // keep me\n  \"mcp\": { \"servers\": { \"keytwig\": { \"type\": \"local\", \"command\": [" + string(bin) + ", \"mcp\"] } } },\n}\n")
 	if err := os.WriteFile(jsonc, with, 0o600); err != nil {
 		t.Fatal(err)
 	}
