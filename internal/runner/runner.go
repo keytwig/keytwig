@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -24,15 +25,41 @@ import (
 
 const RefPrefix = "keytwig://"
 
+var nameReRunner = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func deriveVaultVarName(handle, field string) string {
+	parts := []string{handle}
+	if strings.HasPrefix(field, "field:") {
+		parts = append(parts, "field_"+strings.TrimPrefix(field, "field:"))
+	} else {
+		parts = append(parts, field)
+	}
+	up := strings.ToUpper(strings.Join(parts, "_"))
+	var b strings.Builder
+	for _, r := range up {
+		if r == '_' || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	name := b.String()
+	if name == "" || (name[0] >= '0' && name[0] <= '9') {
+		name = "_" + name
+	}
+	return name
+}
+
 // Spec says which secrets to inject.
 type Spec struct {
-	Keys     []string // NAME or VAR=NAME
-	FileKeys []string // NAME or VAR=NAME written to ephemeral 0600 files
-	EnvFile  string   // KEY=value lines, keytwig://NAME resolved
-	All      bool     // every secret (aliases included)
-	Project  bool     // the secrets linked to the project folder containing Cwd
-	Cwd      string
-	Agent    string
+	Keys      []string // NAME or VAR=NAME
+	VaultKeys []string // VAR=HANDLE.password|username|totp|field.KEY (VAR optional)
+	FileKeys  []string // NAME or VAR=NAME written to ephemeral 0600 files
+	EnvFile   string   // KEY=value lines, keytwig://NAME resolved
+	All       bool     // every secret (aliases included)
+	Project   bool     // the secrets linked to the project folder containing Cwd
+	Cwd       string
+	Agent     string
 }
 
 // FileMount describes one file-backed secret to materialize during Run.
@@ -49,11 +76,14 @@ type Resolution struct {
 	Injected   []string // env var names, sorted
 	ProjectDir string
 	Denied     []string // secret names refused by policy (only reported with All/Project)
+	// Redact holds extra values to mask in output (login fields injected via
+	// VaultKeys under a VAR name), keyed by the placeholder name to use.
+	Redact map[string]string
 }
 
 // Resolve applies Spec against the vault and the agent policy.
 func Resolve(v *vault.Vault, cfg config.Config, s Spec) (*Resolution, error) {
-	r := &Resolution{Env: map[string]string{}, Files: map[string]FileMount{}}
+	r := &Resolution{Env: map[string]string{}, Files: map[string]FileMount{}, Redact: map[string]string{}}
 	get := func(name string, strict bool) (string, bool, error) {
 		sec, ok := v.Get(name)
 		if !ok {
@@ -133,6 +163,39 @@ func Resolve(v *vault.Vault, cfg config.Config, s Spec) (*Resolution, error) {
 			return nil, err
 		}
 		r.Env[varName] = val
+	}
+	for _, spec := range s.VaultKeys {
+		spec = strings.TrimSpace(spec)
+		if spec == "" {
+			continue
+		}
+		varName, ref := "", spec
+		if i := strings.IndexByte(spec, '='); i > 0 {
+			varName, ref = strings.TrimSpace(spec[:i]), strings.TrimSpace(spec[i+1:])
+		}
+		handle, field, err := vault.ParseLoginRef(ref)
+		if err != nil {
+			return nil, err
+		}
+		login, ok := v.GetLogin(handle)
+		if !ok {
+			return nil, fmt.Errorf("login %s not found (see `keytwig login ls`)", handle)
+		}
+		if !cfg.Allowed(s.Agent, handle, login.Name) {
+			return nil, fmt.Errorf("login %s is not allowed for agent %q (config.toml [agents])", handle, s.Agent)
+		}
+		value, err := login.FieldValue(field)
+		if err != nil {
+			return nil, err
+		}
+		if varName == "" {
+			varName = deriveVaultVarName(handle, field)
+		}
+		if !nameReRunner.MatchString(varName) {
+			return nil, fmt.Errorf("invalid env var name %q in vault key %q", varName, spec)
+		}
+		r.Env[varName] = value
+		r.Redact[varName] = value
 	}
 	for _, spec := range s.FileKeys {
 		spec = strings.TrimSpace(spec)
@@ -234,7 +297,16 @@ func Run(ctx context.Context, v *vault.Vault, res *Resolution, e Exec) (RunResul
 		cmd.Stdout, cmd.Stderr = e.Stdout, e.Stderr
 	} else {
 		secrets := redactSecrets(v, res)
-		outW, errW = redact.New(e.Stdout, secrets), redact.New(e.Stderr, secrets)
+		// Actively injected login values (password, field.*, totp,
+		// username via --vault-key) get raw-form masking down to 4
+		// chars for this execution only (e.g. a 4-digit field.PIN).
+		injected := map[string]string{}
+		if res != nil {
+			for name, val := range res.Redact {
+				injected[name] = val
+			}
+		}
+		outW, errW = redact.NewWithInjected(e.Stdout, secrets, injected), redact.NewWithInjected(e.Stderr, secrets, injected)
 		cmd.Stdout, cmd.Stderr = outW, errW
 	}
 	if err := cmd.Start(); err != nil {
@@ -276,11 +348,28 @@ func Run(ctx context.Context, v *vault.Vault, res *Resolution, e Exec) (RunResul
 }
 
 func redactSecrets(v *vault.Vault, res *Resolution) map[string]string {
-	out := v.Values()
-	if res == nil || len(res.Env) == 0 {
+	out := v.RedactValues()
+	if res == nil {
 		return out
 	}
-	redact.AddBasicAuthPairs(out, res.Env)
+	// Mask values injected via VaultKeys that RedactValues does not already
+	// cover (e.g. a login username under its VAR name). Values already
+	// present keep their canonical placeholder.
+	if len(res.Redact) > 0 {
+		known := map[string]bool{}
+		for _, val := range out {
+			known[val] = true
+		}
+		for name, val := range res.Redact {
+			if val != "" && !known[val] {
+				out[name] = val
+				known[val] = true
+			}
+		}
+	}
+	if len(res.Env) > 0 {
+		redact.AddBasicAuthPairs(out, res.Env)
+	}
 	return out
 }
 

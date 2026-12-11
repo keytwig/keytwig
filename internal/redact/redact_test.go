@@ -2,6 +2,7 @@ package redact
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -116,5 +117,42 @@ func BenchmarkWriter(b *testing.B) {
 		w := New(bytes.NewBuffer(nil), secrets)
 		_, _ = w.Write(chunk)
 		_ = w.Close()
+	}
+}
+
+func TestRedactShortSecretVariantsAndInjected(t *testing.T) {
+	pin := "1234"
+	b64 := "MTIzNA==" // base64.StdEncoding("1234"), computed independently
+	if got := base64.StdEncoding.EncodeToString([]byte(pin)); got != b64 {
+		t.Fatalf("test vector: base64(1234)=%q want %q", got, b64)
+	}
+	// Passive vault-wide masking: raw 4-digit PIN stays (below MinLen),
+	// but its base64 form (>= MinLen) is masked.
+	var out bytes.Buffer
+	w := New(&out, map[string]string{"PIN": pin})
+	_, _ = w.Write([]byte("raw=1234 b64=" + b64 + " end"))
+	_ = w.Close()
+	if out.String() != "raw=1234 b64=‹keytwig:PIN› end" {
+		t.Fatalf("passive: got %q count=%d", out.String(), w.Count())
+	}
+	// Explicitly injected: raw form is masked too.
+	out.Reset()
+	w2 := NewWithInjected(&out, map[string]string{"PIN": pin}, map[string]string{"PINV": pin})
+	_, _ = w2.Write([]byte("raw=1234 b64=" + b64 + " end"))
+	_ = w2.Close()
+	if strings.Contains(out.String(), pin) || strings.Contains(out.String(), b64) {
+		t.Fatalf("injected PIN leaked: %q", out.String())
+	}
+	if w2.Count() != 2 {
+		t.Fatalf("injected: count=%d out=%q want 2", w2.Count(), out.String())
+	}
+	// AddInjected on an existing writer behaves the same.
+	out.Reset()
+	w3 := New(&out, map[string]string{"OTHER": "other-secret-99"})
+	w3.AddInjected([]string{pin})
+	_, _ = w3.Write([]byte("pin=1234 other=other-secret-99"))
+	_ = w3.Close()
+	if strings.Contains(out.String(), pin) || strings.Contains(out.String(), "other-secret-99") {
+		t.Fatalf("AddInjected leaked: %q", out.String())
 	}
 }

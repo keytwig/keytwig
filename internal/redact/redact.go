@@ -61,30 +61,126 @@ type Writer struct {
 	count   atomic.Int64
 }
 
-// New builds a redacting writer. secrets maps name → value.
+// injectedMinLen is the shortest explicitly injected secret that gets
+// masked (raw form included); see NewWithInjected.
+const injectedMinLen = 4
+
+// New builds a redacting writer. secrets maps name → value. Values of at
+// least 4 bytes contribute their variants whose length is at least MinLen
+// (so the base64 of a 4-digit PIN is masked even though the raw PIN itself
+// is below the passive MinLen threshold).
 func New(out io.Writer, secrets map[string]string) *Writer {
-	w := &Writer{out: out}
-	var pats []pattern
-	seen := map[string]bool{}
-	for name, v := range secrets {
-		if len(v) < MinLen {
+	return buildWriter(out, secrets, nil)
+}
+
+// NewWithInjected is New plus explicitly injected secrets (name → value)
+// for this single execution: their forms down to injectedMinLen bytes are
+// masked, raw included. This covers short secrets a caller actively
+// injected (e.g. a 4-digit login field.PIN via runner/httpclient) without
+// lowering the passive, vault-wide MinLen for every stored value.
+func NewWithInjected(out io.Writer, secrets, injected map[string]string) *Writer {
+	return buildWriter(out, secrets, injected)
+}
+
+type writerOptions struct {
+	injected map[string]string
+}
+
+// Option configures a Writer built with NewWithOptions.
+type Option func(*writerOptions)
+
+// WithInjected registers explicitly injected secrets (see NewWithInjected).
+func WithInjected(injected map[string]string) Option {
+	return func(o *writerOptions) { o.injected = injected }
+}
+
+// NewWithOptions builds a redacting writer with options.
+func NewWithOptions(out io.Writer, secrets map[string]string, opts ...Option) *Writer {
+	var o writerOptions
+	for _, fn := range opts {
+		fn(&o)
+	}
+	return buildWriter(out, secrets, o.injected)
+}
+
+func (w *Writer) addPatternLocked(name, v string, minVariant int, seen map[string]bool) {
+	ph := []byte("‹keytwig:" + name + "›")
+	for _, form := range Variants(v) {
+		if len(form) < minVariant || seen[form] {
 			continue
 		}
-		ph := []byte("‹keytwig:" + name + "›")
-		for _, form := range Variants(v) {
-			if len(form) < MinLen || seen[form] {
-				continue
-			}
-			seen[form] = true
-			pats = append(pats, pattern{value: []byte(form), placeholder: ph})
-		}
-	}
-	sort.Slice(pats, func(i, j int) bool { return len(pats[i].value) > len(pats[j].value) })
-	for _, p := range pats {
+		seen[form] = true
+		p := pattern{value: []byte(form), placeholder: ph}
 		b := p.value[0]
 		w.byFirst[b] = append(w.byFirst[b], p)
 	}
+}
+
+func (w *Writer) sortPatternsLocked() {
+	for i := range w.byFirst {
+		pats := w.byFirst[i]
+		sort.Slice(pats, func(a, b int) bool { return len(pats[a].value) > len(pats[b].value) })
+	}
+}
+
+func buildWriter(out io.Writer, secrets, injected map[string]string) *Writer {
+	w := &Writer{out: out}
+	seen := map[string]bool{}
+	for name, v := range secrets {
+		if len(v) < 4 {
+			continue
+		}
+		w.addPatternLocked(name, v, MinLen, seen)
+	}
+	for name, v := range injected {
+		if len(v) < injectedMinLen {
+			continue
+		}
+		w.addPatternLocked(name, v, injectedMinLen, seen)
+	}
+	w.sortPatternsLocked()
 	return w
+}
+
+// AddInjected registers additional explicitly injected secret values on an
+// existing writer (call before writing): forms down to 4 bytes are masked
+// with a generic ‹keytwig:INJECTED› placeholder.
+func (w *Writer) AddInjected(values []string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	seen := map[string]bool{}
+	for _, pats := range w.byFirst {
+		for _, p := range pats {
+			seen[string(p.value)] = true
+		}
+	}
+	for _, v := range values {
+		if len(v) < injectedMinLen {
+			continue
+		}
+		w.addPatternLocked("INJECTED", v, injectedMinLen, seen)
+	}
+	w.sortPatternsLocked()
+}
+
+// AddInjectedMap registers explicitly injected secrets (name → value) on an
+// existing writer (call before writing).
+func (w *Writer) AddInjectedMap(injected map[string]string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	seen := map[string]bool{}
+	for _, pats := range w.byFirst {
+		for _, p := range pats {
+			seen[string(p.value)] = true
+		}
+	}
+	for name, v := range injected {
+		if len(v) < injectedMinLen {
+			continue
+		}
+		w.addPatternLocked(name, v, injectedMinLen, seen)
+	}
+	w.sortPatternsLocked()
 }
 
 // Count returns how many secret replacements have been written so far.

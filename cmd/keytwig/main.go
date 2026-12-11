@@ -46,7 +46,7 @@ func main() {
 		SilenceErrors: true,
 	}
 	root.AddCommand(initCmd(), statusCmd(), protectCmd(), unlockCmd(), lockCmd(), identityCmd(),
-		scanCmd(), importCmd(), setCmd(), lsCmd(), rmCmd(), runCmd(), httpCmd(), hookCmd(), logCmd(),
+		scanCmd(), importCmd(), setCmd(), lsCmd(), rmCmd(), runCmd(), httpCmd(), loginCmd(), hookCmd(), logCmd(),
 		rewriteCmd(), restoreCmd(), mcpCmd(), installCmd(), uninstallCmd(), doctorCmd(), versionCmd())
 	if err := root.Execute(); err != nil {
 		var ee *exitError
@@ -901,7 +901,7 @@ func loadConfig() config.Config {
 }
 
 func runCmd() *cobra.Command {
-	var keys, fileKeys []string
+	var keys, fileKeys, vaultKeys []string
 	var envFile, agent string
 	var all, project, noRedact bool
 	c := &cobra.Command{
@@ -912,6 +912,8 @@ func runCmd() *cobra.Command {
   -k NAME            inject NAME
   -k VAR=NAME        inject secret NAME as env var VAR
   --file-key NAME    mount secret as an ephemeral 0600 file (VAR=NAME or NAME)
+  --vault-key VAR=HANDLE.password|username|totp|field.KEY
+                     inject a login field (agent policy and output masking apply; origin binding applies to http and login resolve only)
   -p, --project      inject the secrets of the project containing the current folder, under their usual names
   --env-file F       read KEY=value lines; values written as keytwig://NAME are resolved
   --all              inject every secret (aliases included)
@@ -929,7 +931,7 @@ stdout/stderr with ‹keytwig:NAME›. Agent policies from config.toml apply
 			cwd, _ := os.Getwd()
 			ag := agentName(agent)
 			res, err := runner.Resolve(v, loadConfig(), runner.Spec{
-				Keys: keys, FileKeys: fileKeys, EnvFile: envFile, All: all, Project: project, Cwd: cwd, Agent: ag,
+				Keys: keys, FileKeys: fileKeys, VaultKeys: vaultKeys, EnvFile: envFile, All: all, Project: project, Cwd: cwd, Agent: ag,
 			})
 			if err != nil {
 				return err
@@ -946,7 +948,7 @@ stdout/stderr with ‹keytwig:NAME›. Agent policies from config.toml apply
 				Mode:       "cli",
 				Agent:      ag,
 				Cwd:        cwd,
-				Command:    audit.RedactCommand(strings.Join(args, " "), v.Values()),
+				Command:    audit.RedactCommand(strings.Join(args, " "), v.RedactValues()),
 				Injected:   res.Injected,
 				Denied:     res.Denied,
 				ExitCode:   rr.ExitCode,
@@ -963,6 +965,7 @@ stdout/stderr with ‹keytwig:NAME›. Agent policies from config.toml apply
 	}
 	c.Flags().StringSliceVarP(&keys, "key", "k", nil, "secret to inject: NAME or VAR=NAME (repeatable, comma-separated)")
 	c.Flags().StringSliceVar(&fileKeys, "file-key", nil, "file secret to mount ephemerally: NAME or VAR=NAME")
+	c.Flags().StringSliceVar(&vaultKeys, "vault-key", nil, "login field to inject: VAR=HANDLE.password|username|totp|field.KEY (repeatable, comma-separated; agent policy and output masking apply, origin binding is http/login-resolve only)")
 	c.Flags().BoolVarP(&project, "project", "p", false, "inject the current project's secrets under their usual names")
 	c.Flags().StringVar(&envFile, "env-file", "", "env file whose keytwig://NAME values are resolved")
 	c.Flags().BoolVar(&all, "all", false, "inject every secret")
@@ -1019,7 +1022,7 @@ func httpCmd() *cobra.Command {
 				Mode:       "cli-http",
 				Agent:      ag,
 				Cwd:        cwd,
-				Command:    audit.RedactCommand(cmdSummary, v.Values()),
+				Command:    audit.RedactCommand(cmdSummary, v.RedactValues()),
 				Injected:   resp.Injected,
 				ExitCode:   resp.StatusCode,
 				Redactions: resp.Redactions,

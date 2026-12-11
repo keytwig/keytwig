@@ -246,3 +246,120 @@ func TestRunRedactsBasicAuthPair(t *testing.T) {
 		t.Fatalf("expected Basic auth redaction, got %q redactions=%d", out.String(), rr.Redactions)
 	}
 }
+
+const runnerTestTOTPSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+func TestResolveVaultKeysInjectionMaskingAndPolicy(t *testing.T) {
+	v, _ := setupVault(t)
+	if _, err := v.AddLogin(&vault.Login{
+		Handle: "svc1", Name: "Service", Username: "alice_svc", Password: "svc_pass_secret_123",
+		Origins: []string{"https://example.com"}, TOTPSecret: runnerTestTOTPSecret,
+		Fields: map[string]string{"PIN": "pin-secret-value-9"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Resolve(v, config.Config{}, Spec{VaultKeys: []string{
+		"U=svc1.username", "P=svc1.password", "T=svc1.totp", "PINV=svc1.field.PIN",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Env["U"] != "alice_svc" || res.Env["P"] != "svc_pass_secret_123" || res.Env["PINV"] != "pin-secret-value-9" {
+		t.Fatalf("vault env: %+v", res.Env)
+	}
+	if len(res.Env["T"]) != 6 {
+		t.Fatalf("totp env = %q, want 6 digits", res.Env["T"])
+	}
+	for _, want := range []string{"P", "PINV", "T", "U"} {
+		found := false
+		for _, got := range res.Injected {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("injected %v missing %s", res.Injected, want)
+		}
+	}
+	// Bare reference derives the env var name.
+	bare, err := Resolve(v, config.Config{}, Spec{VaultKeys: []string{"svc1.password"}})
+	if err != nil || bare.Env["SVC1_PASSWORD"] != "svc_pass_secret_123" {
+		t.Fatalf("bare vault key: %+v err=%v", bare, err)
+	}
+	// Agent policy deny.
+	cfg := config.Config{Agents: map[string]config.AgentPolicy{"bot": {Deny: []string{"svc1"}}}}
+	if _, err := Resolve(v, cfg, Spec{VaultKeys: []string{"P=svc1.password"}, Agent: "bot"}); err == nil || !strings.Contains(err.Error(), "not allowed for agent") {
+		t.Fatalf("agent deny: err=%v", err)
+	}
+	// Unknown field / handle.
+	if _, err := Resolve(v, config.Config{}, Spec{VaultKeys: []string{"X=svc1.field.NOPE"}}); err == nil {
+		t.Fatal("unknown field accepted")
+	}
+	if _, err := Resolve(v, config.Config{}, Spec{VaultKeys: []string{"X=nope.password"}}); err == nil {
+		t.Fatal("unknown login accepted")
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	var stdout, stderr bytes.Buffer
+	rr, err := Run(context.Background(), v, res, Exec{
+		Shell:  "printf '%s|%s|%s|%s\n' \"$U\" \"$P\" \"$T\" \"$PINV\"",
+		Stdout: &stdout, Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rr.ExitCode != 0 || rr.Redactions < 4 {
+		t.Fatalf("run: %+v out=%q err=%q", rr, stdout.String(), stderr.String())
+	}
+	combined := stdout.String() + stderr.String()
+	for _, secret := range []string{"alice_svc", "svc_pass_secret_123", "pin-secret-value-9", res.Env["T"]} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("vault value %q leaked: %q", secret, combined)
+		}
+	}
+}
+
+func TestRunRedactsShortInjectedVaultPIN(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh test")
+	}
+	v, _ := setupVault(t)
+	if _, err := v.AddLogin(&vault.Login{
+		Handle: "pin1", Name: "PinService", Username: "alice_svc", Password: "svc_pass_secret_123",
+		Origins: []string{"https://example.com"},
+		Fields:  map[string]string{"PIN": "1234"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Resolve(v, config.Config{}, Spec{VaultKeys: []string{"PINV=pin1.field.PIN"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Env["PINV"] != "1234" {
+		t.Fatalf("PINV = %q", res.Env["PINV"])
+	}
+	b64 := base64.StdEncoding.EncodeToString([]byte("1234"))
+	var out bytes.Buffer
+	rr, err := Run(context.Background(), v, res, Exec{
+		Shell:  "printf 'pin=%s b64=%s\n' \"$PINV\" '" + b64 + "'",
+		Stdout: &out, Stderr: &out,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "1234") || strings.Contains(out.String(), b64) {
+		t.Fatalf("short injected PIN leaked (raw or base64): %q", out.String())
+	}
+	if rr.Redactions < 2 || !strings.Contains(out.String(), "‹keytwig:") {
+		t.Fatalf("expected >=2 redactions, got %+v out=%q", rr, out.String())
+	}
+}

@@ -39,6 +39,8 @@ const Instructions = `keytwig holds this user's API keys, tokens and passwords. 
 - To run a command or script that needs a secret, call keytwig_run: secrets are injected as env vars (or ephemeral 0600 files via file_keys) and masked in output as ‹keytwig:NAME›. Refer to them as $VAR.
 - Inside a project folder, project=true injects that project's secrets under their usual names (DATABASE_URL, ...).
 - keytwig_list shows which secrets exist (names, kind, allowed_hosts, expires). Do not ask the user to paste secrets in chat and never write values into files, notes or messages.
+- keytwig_vault_list shows login credentials (handle, name, username, origins, has_password/has_totp, field names) filtered by url/query; it never returns passwords, TOTP secrets/codes or field values. Logins are browser credentials bound to their origins.
+- In keytwig_http you may use {{vault:HANDLE.username}}, {{vault:HANDLE.password}}, {{vault:HANDLE.totp}} and {{vault:HANDLE.field.KEY}} placeholders; each is only sent when the request URL origin matches the login's origins. In keytwig_run, vault_keys (VAR=HANDLE.password etc.) injects login fields with agent-policy checks and output masking (no origin binding in run: origin binding applies to keytwig_http and login resolve).
 - If a secret is missing, ask the user to add it themselves with ` + "`keytwig set NAME`" + ` in a terminal, or import an existing .env with keytwig_import.`
 
 type rpcRequest struct {
@@ -142,8 +144,16 @@ func tools() []map[string]any {
 			"inputSchema": obj(map[string]any{"cwd": str("optional folder: also show which env vars its project gets")}),
 		},
 		{
+			"name":        "keytwig_vault_list",
+			"description": "List login credentials available to you (handle, name, username, origins, has_password, has_totp, field names, tags). Optionally filter by url (origin match) and query (handle/name/username/tags). Never returns passwords, TOTP secrets/codes or field values.",
+			"inputSchema": obj(map[string]any{
+				"url":   str("optional page/request URL: only logins whose origins match it"),
+				"query": str("optional text matched against handle, name, username and tags"),
+			}),
+		},
+		{
 			"name":        "keytwig_http",
-			"description": "Make an HTTP request injecting vault secrets via {{NAME}} placeholders, without a shell. Each secret is only sent to hosts listed in [secrets.NAME] allowed_hosts in config.toml. Response is masked.",
+			"description": "Make an HTTP request injecting vault secrets via {{NAME}} placeholders, without a shell. Each secret is only sent to hosts listed in [secrets.NAME] allowed_hosts in config.toml. Login fields may be injected via {{vault:HANDLE.password}} / .username / .totp / .field.KEY placeholders, only when the request origin matches the login's origins. Response is masked.",
 			"inputSchema": obj(map[string]any{
 				"method":      str("HTTP method: GET (default), POST, PUT, PATCH, DELETE, HEAD"),
 				"url":         str("target URL (https, or http only for localhost/127.0.0.1/::1); may contain {{NAME}} outside the host"),
@@ -159,6 +169,7 @@ func tools() []map[string]any {
 				"command":     str("shell command line (sh -c on Unix, cmd /C on Windows)"),
 				"keys":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "secrets to inject: NAME or VAR=NAME"},
 				"file_keys":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "file secrets to mount as ephemeral 0600 files (VAR=path): NAME or VAR=NAME"},
+				"vault_keys":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "login fields to inject: VAR=HANDLE.username|password|totp|field.KEY (agent policy and output masking apply; no origin binding in run)"},
 				"project":     map[string]any{"type": "boolean", "description": "inject the secrets of the project containing cwd, under their usual env names"},
 				"cwd":         str("working directory (default: the server's)"),
 				"timeout_sec": map[string]any{"type": "integer", "description": "default 120, max 1800"},
@@ -196,6 +207,7 @@ func (s *Server) call(ctx context.Context, name string, args map[string]any) (st
 		}
 		if v, err := vault.Open(s.Paths); err == nil {
 			out["values"], out["names"] = len(v.Names()), len(v.Env())
+			out["logins"] = len(v.ListLogins())
 		}
 		b, _ := json.MarshalIndent(out, "", "  ")
 		return string(b), false
@@ -249,6 +261,58 @@ func (s *Server) call(ctx context.Context, name string, args map[string]any) (st
 		b, _ := json.MarshalIndent(out, "", "  ")
 		return string(b), false
 
+	case "keytwig_vault_list":
+		v, err := vault.Open(s.Paths)
+		if err != nil {
+			return err.Error(), true
+		}
+		cfg := s.cfg()
+		type item struct {
+			Handle      string    `json:"handle"`
+			Name        string    `json:"name"`
+			Username    string    `json:"username"`
+			Origins     []string  `json:"origins"`
+			HasPassword bool      `json:"has_password"`
+			HasTOTP     bool      `json:"has_totp"`
+			Fields      []string  `json:"fields"`
+			Note        string    `json:"note"`
+			Tags        []string  `json:"tags"`
+			Updated     time.Time `json:"updated"`
+		}
+		items := make([]item, 0)
+		for _, l := range v.MatchLogins(str("url"), str("query")) {
+			if !cfg.Allowed(s.Agent, l.Handle, l.Name) {
+				continue
+			}
+			fields := make([]string, 0, len(l.Fields))
+			for k := range l.Fields {
+				fields = append(fields, k)
+			}
+			sort.Strings(fields)
+			origins := append([]string{}, l.Origins...)
+			if origins == nil {
+				origins = []string{}
+			}
+			tags := append([]string{}, l.Tags...)
+			if tags == nil {
+				tags = []string{}
+			}
+			items = append(items, item{
+				Handle:      l.Handle,
+				Name:        l.Name,
+				Username:    l.Username,
+				Origins:     origins,
+				HasPassword: l.Password != "",
+				HasTOTP:     strings.TrimSpace(l.TOTPSecret) != "",
+				Fields:      fields,
+				Note:        l.Note,
+				Tags:        tags,
+				Updated:     l.Updated,
+			})
+		}
+		b, _ := json.MarshalIndent(map[string]any{"logins": items}, "", "  ")
+		return string(b), false
+
 	case "keytwig_http":
 		rawURL := str("url")
 		if strings.TrimSpace(rawURL) == "" {
@@ -294,7 +358,7 @@ func (s *Server) call(ctx context.Context, name string, args map[string]any) (st
 			Mode:       "mcp-http",
 			Agent:      s.Agent,
 			Cwd:        s.Cwd,
-			Command:    audit.RedactCommand(cmdSummary, v.Values()),
+			Command:    audit.RedactCommand(cmdSummary, v.RedactValues()),
 			Injected:   resp.Injected,
 			ExitCode:   resp.StatusCode,
 			Redactions: resp.Redactions,
@@ -353,9 +417,17 @@ func (s *Server) call(ctx context.Context, name string, args map[string]any) (st
 				}
 			}
 		}
+		var vaultKeys []string
+		if arr, ok := args["vault_keys"].([]any); ok {
+			for _, k := range arr {
+				if ks, ok := k.(string); ok {
+					vaultKeys = append(vaultKeys, ks)
+				}
+			}
+		}
 		project, _ := args["project"].(bool)
 		cwd := s.resolveCwd(str("cwd"))
-		res, err := runner.Resolve(v, s.cfg(), runner.Spec{Keys: keys, FileKeys: fileKeys, Project: project, Cwd: cwd, Agent: s.Agent})
+		res, err := runner.Resolve(v, s.cfg(), runner.Spec{Keys: keys, FileKeys: fileKeys, VaultKeys: vaultKeys, Project: project, Cwd: cwd, Agent: s.Agent})
 		if err != nil {
 			return err.Error(), true
 		}
@@ -372,7 +444,7 @@ func (s *Server) call(ctx context.Context, name string, args map[string]any) (st
 			Mode:       "mcp",
 			Agent:      s.Agent,
 			Cwd:        cwd,
-			Command:    audit.RedactCommand(command, v.Values()),
+			Command:    audit.RedactCommand(command, v.RedactValues()),
 			Injected:   res.Injected,
 			Denied:     res.Denied,
 			ExitCode:   runRes.ExitCode,

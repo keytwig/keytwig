@@ -41,6 +41,8 @@ type file struct {
 	// Lets `keytwig run --project` inject a project's secrets under their
 	// original names, and `keytwig rewrite` put references back.
 	Projects map[string]map[string]string `json:"projects,omitempty"`
+	// Logins: site credentials bound to origins. Absent in legacy v1 files.
+	Logins map[string]*Login `json:"logins,omitempty"`
 }
 
 // Paths tells where the identity, the encrypted vault, config, and audit log live.
@@ -126,7 +128,7 @@ func Init(p Paths, mode string, passphrase []byte) (bool, error) {
 		os.Remove(p.Identity)
 		return false, err
 	}
-	v := &Vault{paths: p, id: id, f: file{Version: 1, Secrets: map[string]*Secret{}, Projects: map[string]map[string]string{}}, alias: map[string]string{}}
+	v := &Vault{paths: p, id: id, f: file{Version: 1, Secrets: map[string]*Secret{}, Projects: map[string]map[string]string{}, Logins: map[string]*Login{}}, alias: map[string]string{}}
 	return true, v.Save()
 }
 
@@ -169,6 +171,14 @@ func Open(p Paths) (*Vault, error) {
 	}
 	if v.f.Projects == nil {
 		v.f.Projects = map[string]map[string]string{}
+	}
+	if v.f.Logins == nil {
+		v.f.Logins = map[string]*Login{}
+	}
+	for h, l := range v.f.Logins {
+		if l == nil {
+			delete(v.f.Logins, h)
+		}
 	}
 	for name, s := range v.f.Secrets {
 		for _, a := range s.Aliases {
